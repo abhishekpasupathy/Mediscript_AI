@@ -1,0 +1,72 @@
+{
+  "raw_ocr": "DEA#GB 05455616\nLIC#976269\nMEDICALCENTRE\n824 14 Strect\nNew York,NY 91743.USA\nNAME\nJohs S_mitL\nAGE\n34\nADDRESs _162 Example S4, NY\nDATEO9-11-12\nR$\nBefaloc 100mg-1+ab BD\nDorzolamidvm 10 mg-1 tab BD\nCimetidine 50 mg-2 +ab, TD\nOxprelol 50mg-1fQD\nDr. Steve Johnson\nOLABEL\nsignature\nREFILL0①2345 PRN\nWTX-S-PESC-E\nB-899-422-0700",
+  "ocr_confidence": 85.2,
+  "medicines": [
+    {
+      "name": "Betaloc",
+      "form": "Tab.",
+      "dosage": "100mg (1x100mg)",
+      "frequency": "twice daily",
+      "duration": null,
+      "instructions": "Take 1 tablet",
+      "plain_english": "Betaloc (metoprolol) 100mg (1x100mg) ಟ್ಯಾಬ್ ತೆಗೆದುಕೊಳ್ಳಿ. ದಿನಕ್ಕೆ ಎರಡು ಬಾರಿ - ದೀರ್ಘಕಾಲದ ಔಷಧಿ",
+      "generic_name": "metoprolol",
+      "uncertain": false
+    },
+    {
+      "name": "Dorzolamide",
+      "form": "Tab.",
+      "dosage": "10mg (1x10mg)",
+      "frequency": "twice daily",
+      "duration": null,
+      "instructions": "Take 1 tablet",
+      "plain_english": "Dorzolamide (dorzolamide) 10mg (1x10mg) ಟ್ಯಾಬ್ ತೆಗೆದುಕೊಳ್ಳಿ. ದಿನಕ್ಕೆ ಎರಡು ಬಾರಿ - ದೀರ್ಘಕಾಲದ ಔಷಧಿ",
+      "generic_name": "dorzolamide",
+      "uncertain": false
+    },
+    {
+      "name": "Cimetidine",
+      "form": "Tab.",
+      "dosage": "50mg (2x25mg)",
+      "frequency": "three times daily",
+      "duration": null,
+      "instructions": "Take 2 tablets",
+      "plain_english": "ಸಿಮೆಟಿಡಿನ್ (ಸಿಮೆಟಿಡಿನ್) 50mg (2x25mg) ಟ್ಯಾಬ್ ತೆಗೆದುಕೊಳ್ಳಿ. ದಿನಕ್ಕೆ ಮೂರು ಬಾರಿ - ದೀರ್ಘಕಾಲದ ಔಷಧಿ",
+      "generic_name": "cimetidine",
+      "uncertain": false
+    },
+    {
+      "name": "Oxprenolol",
+      "form": "Tab.",
+      "dosage": "50mg (1x50mg)",
+      "frequency": "once daily",
+      "duration": null,
+      "instructions": "Take 1 tablet",
+      "plain_english": "Oxprenolol (oxprenolol) 50mg (1x50mg) ಟ್ಯಾಬ್ ತೆಗೆದುಕೊಳ್ಳಿ. ದಿನಕ್ಕೆ ಒಮ್ಮೆ - ದೀರ್ಘಕಾಲದ ಔಷಧಿ",
+      "generic_name": "oxprenolol",
+      "uncertain": false
+    }
+  ],
+  "doctor_notes": "ಡೋಸೇಜ್ ಸೂಚನೆಗಳನ್ನು ಎಚ್ಚರಿಕೆಯಿಂದ ಅನುಸರಿಸಿ.",
+  "interactions": [
+    {
+      "drugs": [
+        "metoprolol",
+        "dorzolamide"
+      ],
+      "severity": "ಮಧ್ಯಮ",
+      "description": "1042 ಪ್ರತಿಕೂಲ ಘಟನೆ ವರದಿಗಳು ಕಂಡುಬಂದಿವೆ",
+      "severity_percent": 40
+    },
+    {
+      "drugs": [
+        "metoprolol",
+        "cimetidine"
+      ],
+      "severity": "ಮಧ್ಯಮ",
+      "description": "461 ಪ್ರತಿಕೂಲ ಘಟನೆ ವರದಿಗಳು ಕಂಡುಬಂದಿವೆ",
+      "severity_percent": 40
+    }
+  ],
+  "language": "kannada"
+}
