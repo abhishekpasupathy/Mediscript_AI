@@ -1,0 +1,12 @@
+fastapi
+uvicorn[standard]
+python-multipart
+fpdf2
+paddleocr
+pillow
+opencv-python
+groq
+deep-translator
+google-genai
+gTTS
+pytest

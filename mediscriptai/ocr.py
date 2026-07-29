@@ -1,11 +1,17 @@
 # ocr.py
-from paddleocr import PaddleOCR
-
 _ocr = None
 
 def _load():
     global _ocr
     if _ocr is None:
+        try:
+            from paddleocr import PaddleOCR
+        except ImportError as exc:
+            raise RuntimeError(
+                "PaddleOCR is not installed. Install backend dependencies with "
+                "`python3 -m pip install -r requirements.txt`."
+            ) from exc
+
         print("[OCR] Loading PaddleOCR...")
         _ocr = PaddleOCR()
         print("[OCR] Ready.")
