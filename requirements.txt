@@ -10,3 +10,4 @@ deep-translator
 google-genai
 gTTS
 pytest
+requests

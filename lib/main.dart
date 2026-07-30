@@ -8,9 +8,17 @@ import 'dart:io';
 import 'package:image/image.dart' as img;
 import 'package:audioplayers/audioplayers.dart';
 
-final String kBaseUrl = kIsWeb
-    ? "http://localhost:8000"
-    : "http://10.192.99.144:8000";
+import 'download_helper_stub.dart'
+    if (dart.library.html) 'download_helper_web.dart';
+
+const String _configuredBaseUrl = String.fromEnvironment(
+  'MEDISCRIPT_API_BASE_URL',
+);
+
+String get kBaseUrl {
+  if (_configuredBaseUrl.isNotEmpty) return _configuredBaseUrl;
+  return kIsWeb ? "http://localhost:8000" : "http://127.0.0.1:8000";
+}
 
 const Color kBg = Color(0xFF050A18);
 const Color kBg2 = Color(0xFF0D1425);
@@ -283,29 +291,33 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
         headers: {"Content-Type": "application/json"},
         body: jsonEncode(reportData),
       );
-      if (response.statusCode == 200 && kIsWeb) {
-        _triggerWebDownload(response.bodyBytes);
+      if (response.statusCode == 200) {
+        _downloadPdfBytes(response.bodyBytes);
       } else if (response.statusCode != 200) {
-        setState(() => _errorMessage = "PDF generation failed");
+        setState(
+          () =>
+              _errorMessage = "PDF generation failed (${response.statusCode})",
+        );
       }
     } catch (e) {
       setState(() => _errorMessage = "Download Error: $e");
     }
   }
 
-  void _triggerWebDownload(Uint8List bytes) {
+  void _downloadPdfBytes(Uint8List bytes) {
     if (!kIsWeb) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('PDF download available on web only')),
       );
       return;
     }
-    final base64 = base64Encode(bytes);
-    final dataUrl = 'data:application/pdf;base64,$base64';
-    final anchor = Uri.parse(dataUrl);
-    debugPrint('PDF ready: $anchor');
+    triggerFileDownload(
+      bytes,
+      'MediScript_Report_${DateTime.now().millisecondsSinceEpoch}.pdf',
+      'application/pdf',
+    );
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Report generated successfully')),
+      const SnackBar(content: Text('Report downloaded successfully')),
     );
   }
 

@@ -1,7 +1,7 @@
 import os
 import copy
 import tempfile
-import io
+import base64
 from fastapi import FastAPI, UploadFile, File, Form, Response
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -11,6 +11,7 @@ from ocr import extract_text
 from llm import to_json
 from openfda import check_interactions
 from translation import translate_output
+from voice import generate_voice_summary
 
 app = FastAPI()
 
@@ -30,6 +31,7 @@ def home():
 async def analyze(
     file: UploadFile = File(...),
     lang: str = Form(default="english"),
+    include_voice: bool = Form(default=False),
 ):
     suffix = os.path.splitext(file.filename or "image.jpg")[1] or ".jpg"
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
@@ -68,6 +70,22 @@ async def analyze(
             output = translate_output(copy.deepcopy(base_json), lang)
         else:
             output = base_json
+
+        if include_voice:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as voice_tmp:
+                voice_path = voice_tmp.name
+            try:
+                print(f"[/analyze] Generating voice summary in {lang}...")
+                if generate_voice_summary(output, lang, voice_path):
+                    with open(voice_path, "rb") as audio_file:
+                        output["voice_base64"] = base64.b64encode(
+                            audio_file.read()
+                        ).decode("ascii")
+            except Exception as voice_error:
+                print(f"[/analyze] Voice generation skipped: {voice_error}")
+            finally:
+                if os.path.exists(voice_path):
+                    os.unlink(voice_path)
 
         return JSONResponse(output)
 
@@ -117,10 +135,12 @@ async def generate_pdf(data: dict):
                 pdf.multi_cell(0, 7, f"- {inter.get('description', '')}")
                 pdf.ln(2)
 
-        # Output to bytes
         pdf_output = pdf.output(dest='S')
-        # fpdf2 returns bytes in 'S' mode, but we wrap in bytes() to be safe for FastAPI
-        pdf_bytes = bytes(pdf_output)
+        pdf_bytes = (
+            pdf_output
+            if isinstance(pdf_output, bytes)
+            else pdf_output.encode("latin-1")
+        )
 
         return Response(
             content=pdf_bytes,
