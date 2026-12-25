@@ -36,13 +36,19 @@ def generate_voice_summary(prescription_data: dict, lang: str, output_path: str)
         True if successful, False otherwise.
     """
     code = LANGUAGE_CODES.get(lang.lower(), "en")
+    medicines = [
+        medicine for medicine in prescription_data.get("medicines", [])
+        if not medicine.get("uncertain") and medicine.get("plain_english")
+    ]
+    if not medicines and not prescription_data.get("doctor_notes"):
+        return False
     
     # Build the script
     script_parts = []
     
     if lang.lower() == "english":
         script_parts.append("Here is your prescription summary.")
-        for med in prescription_data.get("medicines", []):
+        for med in medicines:
             script_parts.append(
                 f"For {med.get('name', 'this medicine')}, {med.get('plain_english', '')}."
             )
@@ -50,11 +56,8 @@ def generate_voice_summary(prescription_data: dict, lang: str, output_path: str)
         if doctor_note:
             script_parts.append(f"Doctor's note: {doctor_note}")
     else:
-        # Non-English: just read the plain_english for each medicine and doctor's note
-        for med in prescription_data.get("medicines", []):
-            plain = med.get('plain_english', '')
-            if plain:
-                script_parts.append(plain)
+        for med in medicines:
+            script_parts.append(f"{med.get('name', 'Medicine')}: {med['plain_english']}")
         doctor_note = prescription_data.get('doctor_notes', '')
         if doctor_note:
             script_parts.append(doctor_note)

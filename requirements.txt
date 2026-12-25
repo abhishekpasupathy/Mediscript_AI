@@ -1,8 +1,11 @@
 fastapi
+pydantic>=2,<3
 uvicorn[standard]
 python-multipart
-fpdf2
+fpdf2==2.8.7
+uharfbuzz
 paddleocr
+paddlepaddle==3.3.1; sys_platform == "darwin" and platform_machine == "arm64"
 pillow
 opencv-python
 groq
@@ -10,4 +13,5 @@ deep-translator
 google-genai
 gTTS
 pytest
+httpx
 requests

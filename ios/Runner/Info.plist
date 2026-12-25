@@ -2,6 +2,17 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSCameraUsageDescription</key>
+	<string>MediScript uses the camera to photograph a prescription you choose to scan.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>MediScript opens your photo library so you can select a prescription image.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>MediScript can connect to a local analysis server you configure.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>CFBundleDevelopmentRegion</key>

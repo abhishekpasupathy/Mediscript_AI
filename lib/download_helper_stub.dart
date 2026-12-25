@@ -1,5 +1,16 @@
-import 'dart:typed_data';
+import 'package:flutter/services.dart';
 
-void triggerFileDownload(Uint8List bytes, String filename, String mimeType) {
-  throw UnsupportedError('File download is only available on web.');
+const _reportExport = MethodChannel('mediscript/report_export');
+
+Future<bool> triggerFileDownload(
+  Uint8List bytes,
+  String filename,
+  String mimeType,
+) async {
+  return await _reportExport.invokeMethod<bool>('save', {
+        'bytes': bytes,
+        'filename': filename,
+        'mimeType': mimeType,
+      }) ??
+      false;
 }

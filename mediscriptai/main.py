@@ -1,19 +1,30 @@
-import os
-import copy
-import tempfile
 import base64
+import copy
+import logging
+import shutil
+import tempfile
+from pathlib import Path
+
 from fastapi import FastAPI, UploadFile, File, Form, Response
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from fpdf import FPDF
+from groq import APIConnectionError, APIError, APIStatusError, APITimeoutError, RateLimitError
+from PIL import UnidentifiedImageError
 
-from ocr import extract_text
-from llm import to_json
-from openfda import check_interactions
-from translation import translate_output
+from ocr import LINE_PREVIEW_MAX_BYTES, read_prescription, retry_source_line
+from llm import GROQ_MODEL, InvalidModelResponse, ModelConfigurationError, to_json
+from openfda import lookup_adverse_events
+from pdf_report import (
+    PrescriptionReport,
+    ReportFontUnavailable,
+    UnsupportedReportText,
+    render_prescription_report,
+)
+from translation import SUPPORTED_LANGUAGES, translate_output
 from voice import generate_voice_summary
 
 app = FastAPI()
+logger = logging.getLogger(__name__)
 
 app.add_middleware(
     CORSMiddleware,
@@ -27,129 +38,168 @@ app.add_middleware(
 def home():
     return {"message": "MediScript backend is running"}
 
+
+def _scan_error(status: int, code: str, message: str) -> JSONResponse:
+    logger.warning("Scan failed: %s", code)
+    return JSONResponse(
+        status_code=status,
+        content={"error": message, "code": code},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.post("/analyze")
-async def analyze(
+def analyze(
     file: UploadFile = File(...),
     lang: str = Form(default="english"),
     include_voice: bool = Form(default=False),
 ):
-    suffix = os.path.splitext(file.filename or "image.jpg")[1] or ".jpg"
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(await file.read())
-        tmp_path = tmp.name
-
+    lang = lang.strip().lower()
+    if lang not in SUPPORTED_LANGUAGES:
+        return _scan_error(422, "unsupported_language", "Choose a supported report language.")
     try:
-        print(f"\n[/analyze] OCR starting on {tmp_path}")
-        raw_text, ocr_confidence = extract_text(tmp_path)
-        print(f"[/analyze] OCR done. Confidence: {ocr_confidence}%")
+        with tempfile.TemporaryDirectory() as work_dir:
+            image_path = Path(work_dir) / "upload"
+            with image_path.open("wb") as image_file:
+                shutil.copyfileobj(file.file, image_file)
+            reading = read_prescription(str(image_path), include_evidence=True)
+        raw_text, ocr_confidence = reading.text, reading.confidence
 
-        print("[/analyze] LLM starting...")
-        result = to_json(raw_text)
-        medicines = result.get("medicines", [])
-        print(f"[/analyze] LLM done. {len(medicines)} medicines found.")
-
-        print("[/analyze] Checking drug interactions...")
-        generic_medicines = [
-            {**m, "name": m.get("generic_name") or m["name"]}
-            for m in medicines
-        ]
-        interactions = check_interactions(generic_medicines)
-        print(f"[/analyze] Interactions found: {len(interactions)}")
-
+        if sum(char.isalnum() for char in raw_text) < 2:
+            return _scan_error(
+                422, "no_readable_text",
+                "No readable prescription text was detected. Try a clearer image.",
+            )
+        medicines = to_json(
+            raw_text, reading.review_lines, reading.alternate_lines, reading.line_bounds,
+        )["medicines"]
+        lines = raw_text.splitlines()
+        for medicine in medicines:
+            line = medicine.get("review_source_line", medicine.get("source_line"))
+            if not medicine.get("uncertain") or not isinstance(line, int) or not 1 <= line <= len(lines):
+                continue
+            evidence = {"selected_text": lines[line - 1]}
+            if alternate := reading.alternate_lines.get(line):
+                evidence["alternate_text"] = alternate
+            if region := reading.source_regions.get(line):
+                try:
+                    preview = region.jpeg_preview()
+                except (OSError, ValueError):
+                    logger.warning("OCR source crop could not be encoded")
+                else:
+                    evidence["crop_jpeg_base64"] = base64.b64encode(preview).decode("ascii")
+            medicine["review_evidence"] = evidence
+        lookup = lookup_adverse_events(medicines).model_dump(mode="json")
         base_json = {
             "raw_ocr": raw_text,
             "ocr_confidence": ocr_confidence,
             "medicines": medicines,
-            "interactions": interactions,
-            "doctor_notes": "Follow the dosage instructions carefully.",
+            "adverse_event_lookup": lookup,
+            "interactions": lookup["matches"],
+            "doctor_notes": "",
             "language": lang,
         }
 
-        if lang != "english":
-            print(f"[/analyze] Translating to {lang}...")
+        if medicines and lang != "english":
             output = translate_output(copy.deepcopy(base_json), lang)
         else:
             output = base_json
 
-        if include_voice:
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as voice_tmp:
-                voice_path = voice_tmp.name
+        if include_voice and medicines:
+            use_source = bool(output.get("translation_status"))
+            voice_data = base_json if use_source else output
+            voice_language = "english" if use_source else lang
             try:
-                print(f"[/analyze] Generating voice summary in {lang}...")
-                if generate_voice_summary(output, lang, voice_path):
-                    with open(voice_path, "rb") as audio_file:
-                        output["voice_base64"] = base64.b64encode(
-                            audio_file.read()
-                        ).decode("ascii")
-            except Exception as voice_error:
-                print(f"[/analyze] Voice generation skipped: {voice_error}")
-            finally:
-                if os.path.exists(voice_path):
-                    os.unlink(voice_path)
+                with tempfile.TemporaryDirectory() as work_dir:
+                    voice_path = Path(work_dir) / "summary.mp3"
+                    if generate_voice_summary(voice_data, voice_language, str(voice_path)):
+                        audio = voice_path.read_bytes()
+                        if audio:
+                            output["voice_base64"] = base64.b64encode(audio).decode("ascii")
+                            output["voice_language"] = voice_language
+                        else:
+                            output["voice_status"] = "unavailable"
+                    else:
+                        output["voice_status"] = "no_verified_directions"
+            except Exception as exc:
+                logger.warning("Scan voice generation failed: %s", type(exc).__name__)
+                output["voice_status"] = "unavailable"
 
-        return JSONResponse(output)
+        return JSONResponse(output, headers={"Cache-Control": "no-store"})
 
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return JSONResponse(status_code=500, content={"error": str(e)})
-    finally:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
+    except UnidentifiedImageError:
+        return _scan_error(
+            422, "unreadable_image",
+            "The uploaded file could not be opened as an image.",
+        )
+    except InvalidModelResponse:
+        return _scan_error(
+            502, "invalid_extraction",
+            "The analysis service returned an invalid result. Try the scan again.",
+        )
+    except APITimeoutError:
+        return _scan_error(
+            504, "analysis_timeout",
+            "The analysis service took too long to respond. Try again.",
+        )
+    except (ModelConfigurationError, RateLimitError, APIConnectionError):
+        return _scan_error(
+            503, "analysis_unavailable",
+            "The analysis service is temporarily unavailable.",
+        )
+    except APIError as exc:
+        status = exc.status_code if isinstance(exc, APIStatusError) else "unknown"
+        logger.warning("Groq request failed: model=%s status=%s", GROQ_MODEL, status)
+        return _scan_error(
+            502, "analysis_provider_error",
+            "The analysis service could not complete the scan.",
+        )
+    except Exception as exc:
+        logger.error("Scan processing error: %s", type(exc).__name__)
+        return _scan_error(500, "scan_failed", "The prescription scan could not be completed.")
+
+@app.post("/ocr/retry")
+def retry_ocr(file: UploadFile = File(...)):
+    try:
+        jpeg = file.file.read(LINE_PREVIEW_MAX_BYTES + 1)
+        if len(jpeg) > LINE_PREVIEW_MAX_BYTES:
+            return _scan_error(413, "ocr_crop_too_large", "The source crop is too large.")
+        text = retry_source_line(jpeg)
+    except UnidentifiedImageError:
+        return _scan_error(422, "invalid_ocr_crop", "The source crop could not be opened.")
+    except Exception as exc:
+        logger.warning("Targeted OCR failed: %s", type(exc).__name__)
+        return _scan_error(500, "ocr_retry_failed", "The OCR retry could not be completed.")
+    if not text:
+        return _scan_error(422, "no_readable_line", "The retry found no single readable line.")
+    return JSONResponse({"text": text}, headers={"Cache-Control": "no-store"})
+
 
 @app.post("/generate-pdf")
-async def generate_pdf(data: dict):
+def generate_pdf(data: PrescriptionReport):
     try:
-        pdf = FPDF()
-        pdf.add_page()
-        
-        # UI Matching Style
-        pdf.set_fill_color(13, 20, 37) # Matches kBg2
-        pdf.rect(0, 0, 210, 297, 'F')
-        
-        pdf.set_text_color(0, 245, 255) # Matches kCyan
-        pdf.set_font("Arial", "B", 22)
-        pdf.cell(0, 20, "MediScript AI Analysis Report", ln=True, align='C')
-        
-        pdf.set_text_color(255, 255, 255)
-        pdf.ln(10)
-        
-        for med in data.get("medicines", []):
-            pdf.set_draw_color(0, 245, 255)
-            pdf.set_font("Arial", "B", 14)
-            pdf.cell(0, 10, f"Medicine: {med.get('name', 'Unknown')}", ln=True)
-            
-            pdf.set_font("Arial", size=11)
-            pdf.cell(0, 8, f"Dosage: {med.get('dosage', 'N/A')}", ln=True)
-            pdf.multi_cell(0, 8, f"Instructions: {med.get('instructions', 'None provided')}")
-            pdf.ln(5)
-
-        # Interactions Section
-        interactions = data.get("interactions", [])
-        if interactions:
-            pdf.set_text_color(255, 75, 75) # Matches kRed
-            pdf.set_font("Arial", "B", 14)
-            pdf.cell(0, 15, "Drug Interaction Warnings:", ln=True)
-            pdf.set_font("Arial", size=10)
-            for inter in interactions:
-                pdf.multi_cell(0, 7, f"- {inter.get('description', '')}")
-                pdf.ln(2)
-
-        pdf_output = pdf.output(dest='S')
-        pdf_bytes = (
-            pdf_output
-            if isinstance(pdf_output, bytes)
-            else pdf_output.encode("latin-1")
+        pdf_bytes = render_prescription_report(data)
+    except ReportFontUnavailable as exc:
+        logger.error("PDF font setup unavailable: %s", exc)
+        return JSONResponse(
+            status_code=503,
+            content={"error": "Multilingual PDF export is unavailable on this server."},
         )
-
-        return Response(
-            content=pdf_bytes,
-            media_type="application/pdf",
-            headers={
-                "Content-Disposition": "attachment; filename=MediScript_Report.pdf",
-                "Access-Control-Expose-Headers": "Content-Disposition"
-            }
+    except UnsupportedReportText:
+        return JSONResponse(
+            status_code=422,
+            content={"error": "The report contains characters the PDF fonts cannot render."},
         )
-    except Exception as e:
-        print(f"PDF Error: {e}")
-        return JSONResponse(status_code=500, content={"error": str(e)})
+    except Exception as exc:
+        logger.error("PDF rendering failed: %s", type(exc).__name__)
+        return JSONResponse(status_code=500, content={"error": "PDF generation failed."})
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": "attachment; filename=MediScript_Report.pdf",
+            "Access-Control-Expose-Headers": "Content-Disposition",
+            "Cache-Control": "no-store",
+        },
+    )

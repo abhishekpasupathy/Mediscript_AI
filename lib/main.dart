@@ -1,15 +1,19 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:http/http.dart' as http;
-import 'dart:io';
-import 'package:image/image.dart' as img;
+import 'dart:io' show Platform;
 import 'package:audioplayers/audioplayers.dart';
 
 import 'download_helper_stub.dart'
     if (dart.library.html) 'download_helper_web.dart';
+import 'scan_response.dart';
+import 'ocr_evidence_panel.dart';
+import 'prescription_image.dart';
+import 'prescription_image_editor.dart';
 
 const String _configuredBaseUrl = String.fromEnvironment(
   'MEDISCRIPT_API_BASE_URL',
@@ -17,8 +21,12 @@ const String _configuredBaseUrl = String.fromEnvironment(
 
 String get kBaseUrl {
   if (_configuredBaseUrl.isNotEmpty) return _configuredBaseUrl;
-  return kIsWeb ? "http://localhost:8000" : "http://127.0.0.1:8000";
+  if (kIsWeb) return "http://localhost:8000";
+  if (Platform.isAndroid) return "http://10.0.2.2:8000";
+  return "http://127.0.0.1:8000";
 }
+
+bool get _supportsCamera => kIsWeb || Platform.isIOS || Platform.isAndroid;
 
 const Color kBg = Color(0xFF050A18);
 const Color kBg2 = Color(0xFF0D1425);
@@ -146,15 +154,23 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
-  File? _image;
-  Uint8List? _webImageBytes;
+  Uint8List? _imageBytes;
+  Uint8List? _originalImageBytes;
+  PrescriptionImageEdit _imageEdit = originalPrescriptionImage;
+  List<ImageQualityWarning> _imageWarnings = const [];
+  bool _preparingImage = false;
   bool _loading = false;
+  bool _emptyScan = false;
   String? _errorMessage;
   List<Map<String, dynamic>> _medicines = [];
-  List<Map<String, dynamic>> _interactions = [];
-  String _ocrConfidence = "";
+  AdverseEventLookup? _adverseEventLookup;
+  num? _ocrConfidence;
+  String? _voiceNotice;
+  String? _translationNotice;
+  String? _translationStatus;
   String _selectedLanguage = 'english';
   final AudioPlayer _audioPlayer = AudioPlayer();
+  bool get _imageBusy => _loading || _preparingImage;
 
   final ImagePicker _picker = ImagePicker();
   final List<Particle> _particles = [];
@@ -227,166 +243,219 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
     super.dispose();
   }
 
-  /// Resize image to max 1500px (safe for backend)
-  Future<Uint8List> _resizeImage(
-    Uint8List originalBytes, {
-    int maxWidth = 1500,
-    int maxHeight = 1500,
-  }) async {
-    img.Image? image = img.decodeImage(originalBytes);
-    if (image == null) return originalBytes;
-    img.Image resized = img.copyResize(
-      image,
-      width: image.width > maxWidth ? maxWidth : null,
-      height: image.height > maxHeight ? maxHeight : null,
-    );
-    return Uint8List.fromList(img.encodeJpg(resized, quality: 85));
+  Future<void> _pickImage(ImageSource source) async {
+    if (_imageBusy) return;
+    setState(() => _preparingImage = true);
+    try {
+      final picked = await _picker.pickImage(
+        source: source,
+        requestFullMetadata: false,
+      );
+      if (picked == null || !mounted) return;
+      final original = await picked.readAsBytes();
+      final image = await compute(preparePrescriptionImage, original);
+      if (!mounted) return;
+      _setScanImage(original, image, originalPrescriptionImage);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _errorMessage = "Could not open the selected image.");
+      }
+    } finally {
+      if (mounted) setState(() => _preparingImage = false);
+    }
   }
 
-  Future<void> _pickImage(ImageSource source) async {
-    final picked = await _picker.pickImage(source: source);
-    if (picked == null) return;
-
-    if (kIsWeb) {
-      final bytes = await picked.readAsBytes();
-      final resized = await _resizeImage(bytes);
-      setState(() {
-        _webImageBytes = resized;
-        _image = File(picked.path);
-        _errorMessage = null;
-        _medicines = [];
-        _interactions = [];
-        _ocrConfidence = "";
-      });
-    } else {
-      // Read file, resize, save to a temporary file for upload
-      final originalBytes = await File(picked.path).readAsBytes();
-      final resizedBytes = await _resizeImage(originalBytes);
-      final tempFile = File(
-        '${Directory.systemTemp.path}/resized_${DateTime.now().millisecondsSinceEpoch}.jpg',
-      );
-      await tempFile.writeAsBytes(resizedBytes);
-      setState(() {
-        _image = tempFile;
-        _errorMessage = null;
-        _medicines = [];
-        _interactions = [];
-        _ocrConfidence = "";
-      });
-      // Clean up old temp files later (optional)
-    }
+  void _setScanImage(
+    Uint8List original,
+    PreparedPrescriptionImage image,
+    PrescriptionImageEdit edit,
+  ) {
+    setState(() {
+      _originalImageBytes = original;
+      _imageBytes = image.bytes;
+      _imageEdit = edit;
+      _imageWarnings = image.warnings;
+      _errorMessage = null;
+      _emptyScan = false;
+      _medicines = [];
+      _adverseEventLookup = null;
+      _ocrConfidence = null;
+      _voiceNotice = null;
+      _translationNotice = null;
+      _translationStatus = null;
+    });
     _resultCtrl.reset();
+  }
+
+  Future<void> _editImage() async {
+    final original = _originalImageBytes;
+    if (original == null || _imageBusy) return;
+    final edit = await showDialog<PrescriptionImageEdit>(
+      context: context,
+      builder: (_) => PrescriptionImageEditor(
+        originalBytes: original,
+        initialEdit: _imageEdit,
+      ),
+    );
+    if (!mounted || edit == null || edit == _imageEdit || _imageBusy) return;
+    setState(() => _preparingImage = true);
+    try {
+      final image = await compute(applyPrescriptionImageEdit, (
+        bytes: original,
+        edit: edit,
+      ));
+      if (mounted) _setScanImage(original, image, edit);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _errorMessage = 'Could not apply the image edit.');
+      }
+    } finally {
+      if (mounted) setState(() => _preparingImage = false);
+    }
   }
 
   Future<void> _downloadReport() async {
     if (_medicines.isEmpty) return;
+    setState(() => _errorMessage = null);
     try {
       final reportData = {
-        "medicines": _medicines,
-        "interactions": _interactions,
+        "medicines": [
+          for (final medicine in _medicines)
+            Map<String, dynamic>.of(medicine)..remove('review_evidence'),
+        ],
+        "adverse_event_lookup": _adverseEventLookup?.payload,
         "ocr_confidence": _ocrConfidence,
+        "translation_status": _translationStatus,
       };
       final response = await http.post(
         Uri.parse("$kBaseUrl/generate-pdf"),
         headers: {"Content-Type": "application/json"},
         body: jsonEncode(reportData),
       );
+      if (!mounted) return;
       if (response.statusCode == 200) {
-        _downloadPdfBytes(response.bodyBytes);
-      } else if (response.statusCode != 200) {
-        setState(
-          () =>
-              _errorMessage = "PDF generation failed (${response.statusCode})",
-        );
+        await _downloadPdfBytes(response.bodyBytes);
+      } else {
+        var message = "PDF generation failed (${response.statusCode})";
+        if (response.headers['content-type']?.contains('application/json') ??
+            false) {
+          final data = jsonDecode(response.body);
+          if (data is Map<String, dynamic> && data['error'] is String) {
+            message = data['error'] as String;
+          }
+        }
+        setState(() => _errorMessage = message);
       }
-    } catch (e) {
-      setState(() => _errorMessage = "Download Error: $e");
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _errorMessage = "PDF download failed.");
     }
   }
 
-  void _downloadPdfBytes(Uint8List bytes) {
-    if (!kIsWeb) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('PDF download available on web only')),
-      );
-      return;
-    }
-    triggerFileDownload(
+  Future<void> _downloadPdfBytes(Uint8List bytes) async {
+    final saved = await triggerFileDownload(
       bytes,
       'MediScript_Report_${DateTime.now().millisecondsSinceEpoch}.pdf',
       'application/pdf',
     );
+    if (!mounted || !saved) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Report downloaded successfully')),
+      SnackBar(
+        content: Text(kIsWeb ? 'Report download started.' : 'Report saved.'),
+      ),
     );
   }
 
   Future<void> _sendToAPI() async {
-    if (_image == null && _webImageBytes == null) {
+    if (_imageBusy) return;
+    final image = _imageBytes;
+    if (image == null) {
       setState(() => _errorMessage = "SCAN TARGET REQUIRED");
       return;
     }
     setState(() {
       _loading = true;
+      _emptyScan = false;
       _errorMessage = null;
       _medicines = [];
-      _interactions = [];
-      _ocrConfidence = "";
+      _adverseEventLookup = null;
+      _ocrConfidence = null;
+      _voiceNotice = null;
+      _translationNotice = null;
+      _translationStatus = null;
     });
     _scanCtrl.repeat();
+    final client = http.Client();
     try {
       final req = http.MultipartRequest('POST', Uri.parse("$kBaseUrl/analyze"));
       req.fields['lang'] = _selectedLanguage;
       req.fields['include_voice'] = 'true'; // Request voice output
 
-      if (kIsWeb) {
-        // Web: already resized in _pickImage
-        req.files.add(
-          http.MultipartFile.fromBytes(
-            'file',
-            _webImageBytes!,
-            filename: 'prescription.jpg',
-          ),
-        );
-      } else {
-        // Use the resized temp file
-        req.files.add(await http.MultipartFile.fromPath('file', _image!.path));
-      }
+      req.files.add(
+        http.MultipartFile.fromBytes('file', image, filename: 'prescription'),
+      );
 
-      final streamed = await req.send().timeout(const Duration(seconds: 120));
-      final body = await streamed.stream.bytesToString();
-      final data = jsonDecode(body);
-
+      final response = await client
+          .send(req)
+          .then(http.Response.fromStream)
+          .timeout(const Duration(seconds: 120));
+      final result = ScanResponse.fromHttp(
+        response.statusCode,
+        response.bodyBytes,
+      );
+      if (!mounted) return;
       setState(() {
-        _medicines = List<Map<String, dynamic>>.from(data['medicines'] ?? []);
-        _interactions = List<Map<String, dynamic>>.from(
-          data['interactions'] ?? [],
-        );
-        _ocrConfidence = data['ocr_confidence'] != null
-            ? '${data['ocr_confidence']}%'
-            : '';
-        _loading = false;
+        _medicines = result.medicines;
+        _adverseEventLookup = result.adverseEventLookup;
+        _emptyScan = result.medicines.isEmpty;
+        _ocrConfidence = result.ocrConfidence;
+        _voiceNotice = result.voiceNotice;
+        _translationNotice = result.translationNotice;
+        _translationStatus = result.translationStatus;
       });
-      _scanCtrl.stop();
-      _scanCtrl.reset();
       if (_medicines.isNotEmpty) {
         _resultCtrl.reset();
         _resultCtrl.forward();
       }
 
-      // Play voice if present
-      if (data['voice_base64'] != null) {
-        final bytes = base64Decode(data['voice_base64']);
-        final source = BytesSource(bytes);
-        await _audioPlayer.play(source);
+      final voice = result.voiceBase64;
+      if (_medicines.isNotEmpty && voice != null) {
+        try {
+          await _audioPlayer.play(BytesSource(base64Decode(voice)));
+        } catch (_) {
+          if (mounted) {
+            setState(() => _voiceNotice = "Voice playback failed.");
+          }
+        }
       }
-    } catch (e) {
-      setState(() {
-        _errorMessage = e.toString();
-        _loading = false;
-      });
-      _scanCtrl.stop();
-      _scanCtrl.reset();
+    } on ScanApiError catch (error) {
+      if (mounted) {
+        setState(() => _errorMessage = error.message);
+      }
+    } on TimeoutException {
+      if (mounted) {
+        setState(() => _errorMessage = "The scan timed out. Try again.");
+      }
+    } on FormatException {
+      if (mounted) {
+        setState(
+          () => _errorMessage = "The server returned an invalid scan response.",
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(
+          () => _errorMessage =
+              "Could not complete the scan. Check the connection and try again.",
+        );
+      }
+    } finally {
+      client.close();
+      if (mounted) {
+        setState(() => _loading = false);
+        _scanCtrl.stop();
+        _scanCtrl.reset();
+      }
     }
   }
 
@@ -413,14 +482,16 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
             const SizedBox(height: 20),
             Row(
               children: [
-                Expanded(
-                  child: _srcBtn(
-                    Icons.camera_alt_rounded,
-                    'CAMERA',
-                    ImageSource.camera,
+                if (_supportsCamera) ...[
+                  Expanded(
+                    child: _srcBtn(
+                      Icons.camera_alt_rounded,
+                      'CAMERA',
+                      ImageSource.camera,
+                    ),
                   ),
-                ),
-                const SizedBox(width: 12),
+                  const SizedBox(width: 12),
+                ],
                 Expanded(
                   child: _srcBtn(
                     Icons.photo_library_rounded,
@@ -491,11 +562,32 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
                         _buildLanguageSelector(),
                         const SizedBox(height: 12),
                         _buildImageZone(),
+                        if (_originalImageBytes != null)
+                          Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: TextButton.icon(
+                              onPressed: _imageBusy ? null : _editImage,
+                              icon: const Icon(Icons.crop_rotate),
+                              label: Text(
+                                _imageEdit == originalPrescriptionImage
+                                    ? 'Crop or straighten'
+                                    : 'Edit scan area',
+                              ),
+                            ),
+                          ),
+                        if (_preparingImage) const LinearProgressIndicator(),
+                        if (_imageWarnings.isNotEmpty)
+                          _buildImageQualityNotice(),
                         const SizedBox(height: 18),
                         _buildActionButtons(),
                         const SizedBox(height: 14),
                         if (_loading) _buildLoading(),
                         if (_errorMessage != null) _buildError(),
+                        if (_emptyScan)
+                          const Text(
+                            'No medicines were identified in this scan.',
+                            style: TextStyle(color: kAmber, fontSize: 13),
+                          ),
                         if (_medicines.isNotEmpty) _buildResults(),
                         const SizedBox(height: 40),
                       ],
@@ -571,9 +663,9 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
             ],
           ),
           const Spacer(),
-          if (_ocrConfidence.isNotEmpty)
+          if (_ocrConfidence != null)
             Text(
-              'OCR $_ocrConfidence',
+              'OCR $_ocrConfidence%',
               style: const TextStyle(
                 color: kCyan,
                 fontSize: 9,
@@ -586,9 +678,10 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
   }
 
   Widget _buildImageZone() {
-    final hasImage = kIsWeb ? _webImageBytes != null : _image != null;
+    final image = _imageBytes;
+    final hasImage = image != null;
     return GestureDetector(
-      onTap: _showSourcePicker,
+      onTap: _imageBusy ? null : _showSourcePicker,
       child: Container(
         height: 215,
         width: double.infinity,
@@ -601,7 +694,7 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
         ),
         child: ClipRRect(
           borderRadius: BorderRadius.circular(22),
-          child: !hasImage
+          child: image == null
               ? Center(
                   child: Icon(
                     Icons.add_a_photo_outlined,
@@ -612,9 +705,7 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
               : Stack(
                   fit: StackFit.expand,
                   children: [
-                    kIsWeb
-                        ? Image.memory(_webImageBytes!, fit: BoxFit.cover)
-                        : Image.file(_image!, fit: BoxFit.cover),
+                    Image.memory(image, fit: BoxFit.contain),
                     if (_loading)
                       AnimatedBuilder(
                         animation: _scanAnim,
@@ -629,14 +720,41 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
     );
   }
 
+  Widget _buildImageQualityNotice() {
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: kAmber.withValues(alpha: 0.09),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: kAmber.withValues(alpha: 0.30)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Check image quality', style: TextStyle(color: kAmber)),
+          for (final warning in _imageWarnings)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                warning.message,
+                style: const TextStyle(color: Colors.white70, fontSize: 12),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildActionButtons() {
     return Row(
       children: [
         Expanded(
           child: _btn(
             Icons.camera_alt_rounded,
-            'CAPTURE',
-            _showSourcePicker,
+            _supportsCamera ? 'CAPTURE' : 'SELECT IMAGE',
+            _imageBusy ? null : _showSourcePicker,
             kCyan,
             false,
           ),
@@ -646,7 +764,7 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
           child: _btn(
             Icons.radar_rounded,
             'ANALYZE',
-            _loading ? null : _sendToAPI,
+            _imageBusy ? null : _sendToAPI,
             kGreen,
             true,
           ),
@@ -709,7 +827,7 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
           ),
           const SizedBox(height: 4),
           Text(
-            'OCR · AI Structuring · Safety Check',
+            'OCR · AI Structuring · openFDA Reports',
             style: TextStyle(
               color: Colors.white.withValues(alpha: 0.3),
               fontSize: 10,
@@ -749,6 +867,14 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _buildSummaryStats(),
+        for (final notice in [_translationNotice, _voiceNotice].nonNulls)
+          Padding(
+            padding: const EdgeInsets.only(top: 12),
+            child: Text(
+              notice,
+              style: const TextStyle(color: Colors.white70, fontSize: 12),
+            ),
+          ),
         const SizedBox(height: 20),
 
         Padding(
@@ -771,7 +897,7 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 4),
           child: Text(
-            'DRUG INTERACTION CHECK',
+            'OPENFDA ADVERSE-EVENT REPORTS',
             style: TextStyle(
               color: Colors.white.withValues(alpha: 0.5),
               fontSize: 10,
@@ -782,22 +908,7 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
         ),
         const SizedBox(height: 8),
 
-        if (_interactions.isNotEmpty)
-          ..._interactions.map(
-            (i) => _buildInteractionBox(
-              true,
-              i['description'] ?? '',
-              i['severity'] ?? '',
-              drugs: List<dynamic>.from(i['drugs'] ?? []),
-              count: i['count'],
-            ),
-          )
-        else
-          _buildInteractionBox(
-            false,
-            "All combinations checked — no major interactions found.",
-            "",
-          ),
+        _buildAdverseEventLookup(),
 
         const SizedBox(height: 30),
         Center(
@@ -827,6 +938,7 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
   }
 
   Widget _buildSummaryStats() {
+    final confidence = _ocrConfidence;
     return Row(
       children: [
         _statItem(
@@ -835,18 +947,8 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
           kGreen,
           _medicines.length / 10.0,
         ),
-        _statItem(
-          _ocrConfidence.replaceAll('%', ''),
-          "OCR confidence",
-          kCyan,
-          0.85,
-        ),
-        _statItem(
-          _interactions.length.toString(),
-          "Interactions",
-          kRed,
-          _interactions.isNotEmpty ? 0.4 : 0.0,
-        ),
+        if (confidence != null)
+          _statItem('$confidence%', "Mean OCR score", kCyan, confidence / 100),
       ],
     );
   }
@@ -883,9 +985,55 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
     );
   }
 
+  Future<String?> _retryOcrCrop(Uint8List crop) async {
+    final client = http.Client();
+    try {
+      final request = http.MultipartRequest(
+        'POST',
+        Uri.parse('$kBaseUrl/ocr/retry'),
+      );
+      request.files.add(
+        http.MultipartFile.fromBytes('file', crop, filename: 'line.jpg'),
+      );
+      final response = await client
+          .send(request)
+          .then(http.Response.fromStream)
+          .timeout(const Duration(seconds: 30));
+      final data = jsonDecode(utf8.decode(response.bodyBytes));
+      if (response.statusCode == 422 &&
+          data is Map &&
+          data['code'] == 'no_readable_line') {
+        return null;
+      }
+      if (response.statusCode == 200 && data is Map && data['text'] is String) {
+        final text = (data['text'] as String).trim();
+        if (text.isNotEmpty) return text;
+      }
+      throw const FormatException('Invalid OCR retry response.');
+    } finally {
+      client.close();
+    }
+  }
+
   Widget _buildMedicineCard(Map<String, dynamic> med) {
     final uncertain = med['uncertain'] == true;
     final cardColor = uncertain ? kAmber : kCyan;
+    final sources = med['source_directions'];
+    final evidence = med['review_evidence'];
+    const reviewLabels = {
+      'name': 'Medicine name',
+      'dosage': 'Amount or unit',
+      'frequency': 'Frequency',
+      'duration': 'Duration',
+      'instructions': 'Directions',
+    };
+    final review = med['review_fields'];
+    final fields = review is List && review.every(reviewLabels.containsKey)
+        ? review.cast<String>()
+        : const <String>[];
+    final partial = uncertain && fields.isNotEmpty && !fields.contains('name');
+    bool showField(String field) =>
+        !uncertain || (partial && !fields.contains(field));
 
     return Container(
       margin: const EdgeInsets.only(top: 12),
@@ -926,7 +1074,7 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
                   ],
                 ),
               ),
-              if (med['dosage'] != null)
+              if (showField('dosage') && med['dosage'] != null)
                 Container(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 10,
@@ -958,15 +1106,44 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
             runSpacing: 6,
             children: [
               if (med['form'] != null) _chip(med['form'], kGreen),
-              if (med['frequency'] != null) _chip(med['frequency'], kCyan),
-              if (med['duration'] != null) _chip(med['duration'], kPink),
-              if (med['instructions'] != null)
+              if (showField('frequency') && med['frequency'] != null)
+                _chip(med['frequency'], kCyan),
+              if (showField('duration') && med['duration'] != null)
+                _chip(med['duration'], kPink),
+              if (showField('instructions') && med['instructions'] != null)
                 _chip(med['instructions'], kAmber),
               if (uncertain) _chip('VERIFY WITH DOCTOR', kRed),
+              if (fields.isEmpty && med['ocr_disagreement'] == true)
+                _chip('OCR READINGS DIFFER', kAmber),
+              for (final field in fields)
+                _chip('${reviewLabels[field]} needs review', kAmber),
             ],
           ),
 
-          if (med['plain_english'] != null) ...[
+          if (partial)
+            const Padding(
+              padding: EdgeInsets.only(top: 8),
+              child: Text(
+                'Partial transcription. Verify the marked fields before use.',
+                style: TextStyle(color: Colors.white70, fontSize: 12),
+              ),
+            ),
+          if (uncertain)
+            OcrEvidencePanel(
+              key: ObjectKey(med),
+              evidence: evidence is Map<String, dynamic> ? evidence : null,
+              retryCrop: _retryOcrCrop,
+            ),
+          if (sources is Map<String, dynamic>) ...[
+            const SizedBox(height: 8),
+            for (final field in ['instructions', 'frequency'])
+              if (showField(field) && sources[field] is String)
+                Text(
+                  'Source $field: ${sources[field]}',
+                  style: const TextStyle(color: Colors.white70, fontSize: 12),
+                ),
+          ],
+          if (!uncertain && med['plain_english'] != null) ...[
             const SizedBox(height: 12),
             Container(
               width: double.infinity,
@@ -979,7 +1156,7 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
                 text: TextSpan(
                   children: [
                     const TextSpan(
-                      text: "How to take: ",
+                      text: "Transcribed details: ",
                       style: TextStyle(
                         color: Colors.white,
                         fontWeight: FontWeight.bold,
@@ -1023,117 +1200,37 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
     );
   }
 
-  Widget _buildInteractionBox(
-    bool isWarning,
-    String text,
-    String severity, {
-    List<dynamic>? drugs,
-    int? count,
-  }) {
-    final color = isWarning ? kRed : kGreen;
-    final severityColor = severity == 'severe' ? kRed : kAmber;
-
+  Widget _buildAdverseEventLookup() {
+    final lookup = _adverseEventLookup;
     return Container(
-      margin: const EdgeInsets.only(top: 10),
+      width: double.infinity,
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.07),
+        color: kCardBg,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: color.withValues(alpha: 0.25)),
+        border: Border.all(color: Colors.white12),
       ),
-      child: Row(
+      child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(
-            isWarning
-                ? Icons.warning_amber_rounded
-                : Icons.check_circle_outline,
-            color: color,
-            size: 20,
+          Text(
+            lookup?.summary ?? 'openFDA lookup coverage is unavailable.',
+            style: const TextStyle(color: Colors.white, fontSize: 13),
           ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (drugs != null && drugs.isNotEmpty) ...[
-                  Text(
-                    drugs.map((d) => d.toString().toUpperCase()).join(' + '),
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                      letterSpacing: 0.5,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                ],
-                if (severity.isNotEmpty) ...[
-                  Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 3,
-                        ),
-                        decoration: BoxDecoration(
-                          color: severityColor.withValues(alpha: 0.15),
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(
-                            color: severityColor.withValues(alpha: 0.4),
-                          ),
-                        ),
-                        child: Text(
-                          'SEVERITY: ${severity.toUpperCase()}',
-                          style: TextStyle(
-                            color: severityColor,
-                            fontSize: 10,
-                            fontWeight: FontWeight.bold,
-                            letterSpacing: 1,
-                          ),
-                        ),
-                      ),
-                      if (count != null) ...[
-                        const SizedBox(width: 8),
-                        Text(
-                          '${_formatCount(count)} reports',
-                          style: TextStyle(
-                            color: Colors.white.withValues(alpha: 0.4),
-                            fontSize: 10,
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                ],
-                Text(
-                  isWarning ? 'What may happen:' : '',
-                  style: TextStyle(
-                    color: Colors.white.withValues(alpha: 0.5),
-                    fontSize: 10,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                if (isWarning) const SizedBox(height: 4),
-                Text(
-                  text,
-                  style: TextStyle(
-                    color: color.withValues(alpha: 0.9),
-                    fontSize: 13,
-                    height: 1.5,
-                  ),
-                ),
-              ],
+          if (lookup != null) ...[
+            for (final line in lookup.matchLines)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(line, style: const TextStyle(fontSize: 13)),
+              ),
+            const SizedBox(height: 8),
+            Text(
+              lookup.limitation,
+              style: const TextStyle(color: Colors.white70, fontSize: 12),
             ),
-          ),
+          ],
         ],
       ),
     );
-  }
-
-  String _formatCount(int count) {
-    if (count >= 1000) return '${(count / 1000).toStringAsFixed(1)}k';
-    return count.toString();
   }
 }

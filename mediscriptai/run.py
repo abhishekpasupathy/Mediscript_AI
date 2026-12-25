@@ -1,8 +1,8 @@
 # run.py
 import sys
 import json
-from ocr import extract_text
-from llm import to_json
+from ocr import read_prescription
+from llm import GROQ_MODEL, InvalidModelResponse, to_json
 
 image_path = sys.argv[1] if len(sys.argv) > 1 else "test.jpg"
 
@@ -11,7 +11,8 @@ print("=" * 55)
 
 # ── Step 1: OCR ───────────────────────────────────────────
 print("Step 1: OCR — PaddleOCR\n")
-raw_text, confidence = extract_text(image_path)
+reading = read_prescription(image_path)
+raw_text, confidence = reading.text, reading.confidence
 
 print("\nRaw OCR output:")
 print("-" * 55)
@@ -20,8 +21,11 @@ print("-" * 55)
 print(f"Avg Confidence: {confidence}%")
 
 # ── Step 2: LLM ───────────────────────────────────────────
-print("\nStep 2: LLM correction — Groq Llama 3\n")
-result = to_json(raw_text)
+print(f"\nStep 2: Medicine extraction — Groq {GROQ_MODEL}\n")
+try:
+    result = to_json(raw_text, reading.review_lines, reading.alternate_lines, reading.line_bounds)
+except InvalidModelResponse as exc:
+    sys.exit(f"Extraction failed: {exc}")
 # Filter out uncertain medicines
 if "medicines" in result:
     result["medicines"] = [m for m in result["medicines"] if not m.get("uncertain", False)]
@@ -34,9 +38,7 @@ print("\n" + "=" * 55)
 print("MEDICINES FOUND")
 print("=" * 55)
 meds = result.get("medicines", [])
-if result.get("parse_error"):
-    print(f"  Parse error: {result['parse_error']}")
-elif not meds:
+if not meds:
     print("No medicines found.")
 else:
     for i, m in enumerate(meds, 1):
